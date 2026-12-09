@@ -86,8 +86,7 @@ public class KissMaidHandler {
         }
 
         UUID playerId = player.getUUID();
-        sessionState.cooldownsByPlayerAndMaid.remove(playerId);
-        sessionState.kissTimestamps.remove(playerId);
+        sessionState.removePlayer(playerId);
         if (sessionState.isEmpty()) {
             SESSION_STATES.remove(server);
         }
@@ -117,22 +116,9 @@ public class KissMaidHandler {
 
         UUID playerId = player.getUUID();
         UUID maidId = maid.getUUID();
-        Map<UUID, Long> playerCooldowns = sessionState.cooldownsByPlayerAndMaid.computeIfAbsent(playerId, k -> new HashMap<>());
-        Long lastKiss = playerCooldowns.get(maidId);
-        if (!ignoreCooldown && lastKiss != null) {
-            long delta = currentTick - lastKiss;
-            if (delta < 0) {
-                TouhouMaidAffection.LOGGER.debug("Detected tick rollback for player {} maid {} (current: {}, last: {}), resetting kiss state.",
-                        playerId, maidId, currentTick, lastKiss);
-                sessionState.cooldownsByPlayerAndMaid.remove(playerId);
-                sessionState.kissTimestamps.remove(playerId);
-            } else if (cooldown > 0 && delta < cooldown) {
-                return false;
-            }
+        if (!sessionState.tryConsumeCooldown(playerId, maidId, currentTick, cooldown, ignoreCooldown)) {
+            return false;
         }
-
-        // Record cooldown
-        playerCooldowns.put(maidId, currentTick);
 
         // Apply favorability (dynamic Type with configured values)
         int favPoints = ModConfig.FAVORABILITY_POINTS.get();
@@ -182,25 +168,56 @@ public class KissMaidHandler {
         int threshold = ModConfig.BUFF_KISS_THRESHOLD.get();
         long window = ModConfig.BUFF_KISS_WINDOW.get();
 
-        List<Long> timestamps = sessionState.kissTimestamps.computeIfAbsent(playerId, k -> new ArrayList<>());
-        timestamps.add(currentTick);
-
-        // Remove timestamps outside the window
-        timestamps.removeIf(t -> (currentTick - t) > window);
-
-        if (timestamps.size() >= threshold) {
-            // Clear timestamps to reset counter
-            timestamps.clear();
-
+        if (sessionState.recordBuffKiss(playerId, currentTick, threshold, window)) {
             applyMaidsPrayer(player, maid, ModConfig.BUFF_DURATION.get());
         }
     }
 
-    private static final class SessionState {
+    static final class SessionState {
         private final Map<UUID, Map<UUID, Long>> cooldownsByPlayerAndMaid = new HashMap<>();
         private final Map<UUID, List<Long>> kissTimestamps = new HashMap<>();
 
-        private boolean isEmpty() {
+        boolean tryConsumeCooldown(UUID playerId, UUID maidId, long currentTick, long cooldown, boolean ignoreCooldown) {
+            Map<UUID, Long> playerCooldowns = cooldownsByPlayerAndMaid.computeIfAbsent(playerId, k -> new HashMap<>());
+            Long lastKiss = playerCooldowns.get(maidId);
+            if (!ignoreCooldown && lastKiss != null) {
+                long delta = currentTick - lastKiss;
+                if (delta < 0) {
+                    TouhouMaidAffection.LOGGER.debug("Detected tick rollback for player {} maid {} (current: {}, last: {}), resetting kiss state.",
+                            playerId, maidId, currentTick, lastKiss);
+                    playerCooldowns.clear();
+                    kissTimestamps.remove(playerId);
+                } else if (cooldown > 0 && delta < cooldown) {
+                    return false;
+                }
+            }
+
+            // Record cooldown
+            playerCooldowns.put(maidId, currentTick);
+            return true;
+        }
+
+        boolean recordBuffKiss(UUID playerId, long currentTick, int threshold, long window) {
+            List<Long> timestamps = kissTimestamps.computeIfAbsent(playerId, k -> new ArrayList<>());
+            timestamps.add(currentTick);
+
+            // Remove timestamps outside the window
+            timestamps.removeIf(t -> t > currentTick || (currentTick - t) > window);
+
+            if (timestamps.size() >= threshold) {
+                // Clear timestamps to reset counter
+                timestamps.clear();
+                return true;
+            }
+            return false;
+        }
+
+        void removePlayer(UUID playerId) {
+            cooldownsByPlayerAndMaid.remove(playerId);
+            kissTimestamps.remove(playerId);
+        }
+
+        boolean isEmpty() {
             return cooldownsByPlayerAndMaid.isEmpty() && kissTimestamps.isEmpty();
         }
     }
